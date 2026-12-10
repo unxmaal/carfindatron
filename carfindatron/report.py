@@ -7,18 +7,39 @@ from .profiles import CROWN
 
 
 def trend(con, profile=CROWN):
-    """Per successful run, median/min/count of focus-trim asking prices for each condition."""
+    """Per successful run, median/min/count of focus-trim asking prices for each condition. A profile with no
+    focus trims wants every trim, not none: a car in its first model year has no settled trim lineup to pick
+    favourites from."""
     out = []
+    only_focus = f"AND trim IN ({','.join('?' * len(profile.focus))}) " if profile.focus else ""
     for run in con.execute("SELECT id, ts FROM runs WHERE ok=1 ORDER BY id"):
         point = {"ts": run[1]}
         for cond in ("cpo", "new"):
             prices = [r[0] for r in con.execute(
                 f"SELECT MIN(price) FROM listings WHERE run_id=? AND model=? AND condition=? AND NOT accident "
-                f"AND trim IN ({','.join('?' * len(profile.focus))}) GROUP BY vin", (run[0], profile.key, cond, *profile.focus))]
+                f"{only_focus}GROUP BY vin", (run[0], profile.key, cond, *profile.focus))]
             if prices:
                 point[cond] = {"median": round(median(prices)), "min": min(prices), "n": len(prices)}
         if len(point) > 1:
             out.append(point)
+    return out
+
+
+SOURCE_LABELS = {"carfax": "Carfax", "carfax_new": "Carfax", "toyota_new": "toyota.com",
+                 "lexus_new": "lexus.com",
+                 "toyota": {"TOYOTA": "Toyota Certified",
+                            "LEXUS": "Lexus Certified (via Toyota's certified inventory)"}}
+
+
+def source_labels(profile):
+    """What the page says it searched. The certified feed is one endpoint serving both makes, so its name
+    depends on the profile's brand, and a Lexus page must not claim it read toyota.com."""
+    out = []
+    for name in profile.sources:
+        label = SOURCE_LABELS.get(name, name)
+        label = label.get(profile.brand, name) if isinstance(label, dict) else label
+        if label not in out:
+            out.append(label)
     return out
 
 
@@ -113,15 +134,15 @@ function hideTip(){tip.hidden=true}
 const NS="http://www.w3.org/2000/svg";
 function el(tag,attrs,parent){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);parent&&parent.appendChild(e);return e}
 
-const PR=D.profile,FOCUS=PR.focus,FL=FOCUS.join(" / "),inFocus=c=>FOCUS.includes(c.trim);
+const PR=D.profile,FOCUS=PR.focus,FL=FOCUS.length?FOCUS.join(" / "):"Every trim",inFocus=c=>!FOCUS.length||FOCUS.includes(c.trim);
 document.title=`${PR.title} · carfindatron`;$("h1").textContent=PR.has_new?`${PR.title}: new and certified pre-owned`:`${PR.title}: certified pre-owned`;
 PR.nav.forEach(n=>{const a=document.createElement("a");a.href=n.href;a.textContent=n.title;if(n.key===PR.key)a.setAttribute("aria-current","page");$("nav").appendChild(a)});
 $("trend-h").textContent=`${FL} asking price over time`;if(!PR.has_new){$("leg-new").hidden=true;$("cond-wrap").hidden=true}
 {const sel=$("f-trim"),opt=(v,t)=>{const o=document.createElement("option");o.value=v;o.textContent=t;sel.appendChild(o)};
- opt("__focus",FL);opt("","All trims");[...new Set(D.cars.map(c=>c.trim).filter(Boolean))].sort().forEach(t=>{if(!(FOCUS.length===1&&FOCUS[0]===t))opt(t,t)})}
+ if(FOCUS.length)opt("__focus",FL);opt("","All trims");[...new Set(D.cars.map(c=>c.trim).filter(Boolean))].sort().forEach(t=>{if(!(FOCUS.length===1&&FOCUS[0]===t))opt(t,t)})}
 if(PR.miles){$("f-mmin").value=PR.miles[0];$("f-mmax").value=PR.miles[1]}
 const P=D.cars.filter(c=>inFocus(c)&&!c.phantom),cnt=(a,k)=>a.filter(c=>c.condition===k).length;
-$("sub").textContent=`Scan ${new Date(D.run.ts).toLocaleString()} from ZIP ${D.zip} · ${D.cars.length} listed (all trims) · ${FL}: ${cnt(P,"cpo")} certified pre-owned${PR.has_new?`, ${cnt(P,"new")} new`:""} · sources: ${PR.has_new?"Carfax, Toyota Certified, toyota.com":"Carfax, Lexus Certified (via Toyota's certified inventory)"}`;
+$("sub").textContent=`Scan ${new Date(D.run.ts).toLocaleString()} from ZIP ${D.zip} · ${D.cars.length} listed (all trims) · ${FL}: ${cnt(P,"cpo")} certified pre-owned${PR.has_new?`, ${cnt(P,"new")} new`:""} · sources: ${PR.sources.join(", ")}`;
 if(D.run.errors.length){const f=D.run.failures||{},w=$("warn");w.className="warn";
  w.textContent="Partial scan: "+D.run.errors.map(e=>e.join(": ")+(f[e[0]]?` (${f[e[0]]} runs running)`:"")).join("; ")}
 $("pm").textContent=D.weights.per_mile;$("pms").textContent=D.weights.per_mile_source==="market"?" (what the market charges per mile on certified cars of this model in this scan)":"";$("fr").textContent=fmt(D.weights.free_radius);$("zp").textContent=D.zip;

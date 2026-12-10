@@ -12,7 +12,9 @@ from .profiles import CROWN, CROWN_PLATINUM_VIN
 
 CARFAX_API = "https://helix.carfax.com/search/v2/vehicles"
 TOYOTA = "https://www.toyotacertified.com"
-TCOM_SEARCH = "https://www.toyota.com/search-inventory/model/toyotacrown/?zipcode={zip}"
+TCOM_SEARCH = "https://www.toyota.com/search-inventory/model/{series}/?zipcode={zip}"
+LEXUS_SEARCH = "https://www.lexus.com/search-inventory/model/{series}/?zipcode={zip}"
+NEW_SEARCH = {"TOYOTA": TCOM_SEARCH, "LEXUS": LEXUS_SEARCH}
 LEXUS_CPO_SEARCH = "https://www.lexus.com/lcertified/search-inventory?zipcode={zip}"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
@@ -100,8 +102,8 @@ def is_platinum(vin):
     return vin.upper().startswith(PLATINUM_VIN_PREFIX)
 
 
-def norm_trim(raw, vin, profile=CROWN):
-    return profile.trim(vin, raw)
+def norm_trim(raw, vin, profile=CROWN, badge=None):
+    return profile.trim(vin, raw, badge)
 
 
 FAMILY_WORDS = (("white", "White"), ("inked", "Black"), ("storm cloud", "Gray"), ("heavy metal", "Gray"),
@@ -173,8 +175,8 @@ def listing(source, vin, year, trim, price, miles, distance, dealer, city, state
             one_owner=False, accident=False, condition="cpo", listed_since=None, msrp=None, note=None,
             doc_fee=None, value=None, followers=None, ext=(None, None, False), int_color=None, fees=None,
             msrp_only=False, use=None, profile=CROWN, url_exact=None, dealer_url=None,
-            photos=None, feed_updated=None):
-    return dict(source=source, model=profile.key, vin=vin, year=int(year), trim=norm_trim(trim, vin, profile), price=int(price),
+            photos=None, feed_updated=None, badge=None):
+    return dict(source=source, model=profile.key, vin=vin, year=int(year), trim=norm_trim(trim, vin, profile, badge), price=int(price),
                 miles=int(miles or 0), distance=int(distance), dealer=dealer, city=city, state=state,
                 url=url, one_owner=bool(one_owner), accident=bool(accident), condition=condition,
                 listed_since=iso_date(listed_since),
@@ -368,13 +370,39 @@ def toyota(zip_code, profile=CROWN, get=http_get, dealers=None):
             use=prior_use([(cfx.get("useType") or {}).get("iconText"), "rental" if v.get("isPreviousRental") else None]),
             profile=profile, url_exact=exact, dealer_url=site,
             photos=sum(1 for m in v.get("media") or [] if m.get("visible", True)),
-            feed_updated=(v.get("eta") or {}).get("lastUpdatedAt")))
+            feed_updated=(v.get("eta") or {}).get("lastUpdatedAt"),
+            badge=(v.get("model") or {}).get("marketingTitle")))
     return out
 
 
-def tcom_page(body, page_no, radius, size=250):
-    """toyota.com moved its query arguments into GraphQL variables (2026-09); older inline arguments still work."""
+LISTING_QUERY = """query getVehicles($zipCode: String, $seriesCodes: String, $distance: Int, $pageNo: Int,
+                  $pageSize: Int, $brand: String) {
+  locateVehiclesByZip(zipCode: $zipCode, seriesCodes: $seriesCodes, distance: $distance, pageNo: $pageNo,
+                      pageSize: $pageSize, brand: $brand, interiorMedia: false) {
+    vehicleSummary {
+      vin year grade dealerCd dealerMarketingName dealerWebsite distance isPreSold inventoryStatus
+      inventoryMileage
+      model { marketingName marketingTitle }
+      price { totalMsrp baseMsrp advertizedPrice sellingPrice nonSpAdvertizedPrice dioTotalDealerSellingPrice }
+      options { marketingName optionType }
+      extColor { marketingName colorFamilies }
+      intColor { marketingName colorFamilies }
+    }
+  }
+}"""
+
+
+def tcom_page(body, page_no, radius, size=250, series=None, brand=None):
+    """toyota.com moved its query arguments into GraphQL variables (2026-09); older inline arguments still work.
+    lexus.com drives the same service but its model page only ever asks how many cars there are, so a page that
+    selects no vehicleSummary has its whole query replaced rather than only its arguments."""
     body = json.loads(json.dumps(body))
+    if "vehicleSummary" not in body.get("query", ""):
+        variables = dict(body.get("variables") or {})
+        variables.update(seriesCodes=series or variables.get("seriesCodes"),
+                         brand=brand or variables.get("themeFullName") or variables.get("brand"),
+                         distance=radius, pageNo=page_no, pageSize=size)
+        return {"query": LISTING_QUERY, "variables": variables}
     if isinstance(body.get("variables"), dict):
         body["variables"].update(distance=radius, pageNo=page_no, pageSize=size, interiorMedia=False)
         return body
@@ -390,9 +418,10 @@ def tcom_vehicles(response_json):
     return data.get("vehicleSummary") or []
 
 
-def tcom_inventory(zip_code, timeout_s=90, radius=5000, size=250, max_pages=12, on_page=None):
-    """New-car inventory from toyota.com. The GraphQL call only fires in a headed browser and cannot be
-    replayed (a replay comes back empty), so every request the page makes is rewritten in flight. The page
+def tcom_inventory(zip_code, series="toyotacrown", brand="TOYOTA", url=TCOM_SEARCH,
+                   timeout_s=90, radius=5000, size=250, max_pages=12, on_page=None):
+    """New-car inventory from the maker's own site. The GraphQL call only fires in a headed browser and cannot
+    be replayed (a replay comes back empty), so every request the page makes is rewritten in flight. The page
     stops asking once it has rendered enough cars, so the search is reloaded once per page of results and the
     run ends at the first short page."""
     from playwright.sync_api import sync_playwright
@@ -411,7 +440,8 @@ def tcom_inventory(zip_code, timeout_s=90, radius=5000, size=250, max_pages=12, 
                 body = route.request.post_data or ""
                 if "locateVehiclesByZip" not in body:
                     return route.continue_()
-                return route.continue_(post_data=json.dumps(tcom_page(json.loads(body), want["page"], radius, size)))
+                return route.continue_(post_data=json.dumps(
+                    tcom_page(json.loads(body), want["page"], radius, size, series, brand)))
 
             def on_response(response):
                 if "graphql" not in response.url or "locateVehiclesByZip" not in (response.request.post_data or ""):
@@ -430,7 +460,8 @@ def tcom_inventory(zip_code, timeout_s=90, radius=5000, size=250, max_pages=12, 
                 want["page"] = page_no
                 for attempt in range(3):
                     seen["count"] = None
-                    pg.goto(TCOM_SEARCH.format(zip=zip_code), wait_until="domcontentloaded", timeout=timeout_s * 1000)
+                    pg.goto(url.format(zip=zip_code, series=series), wait_until="domcontentloaded",
+                            timeout=timeout_s * 1000)
                     deadline = time.time() + 25
                     while seen["count"] is None and time.time() < deadline:
                         pg.wait_for_timeout(500)
@@ -445,38 +476,56 @@ def tcom_inventory(zip_code, timeout_s=90, radius=5000, size=250, max_pages=12, 
         finally:
             browser.close()
     if not cars:
-        raise RuntimeError("toyota.com returned no inventory")
+        raise RuntimeError(f"{urllib.parse.urlsplit(url).netloc} returned no inventory")
     return list(cars.values())
 
 
-def parse_tcom(vehicles, zip_code, profile, dealers):
+def parse_tcom(vehicles, zip_code, profile, dealers, source="toyota_new"):
     year_min, year_max = profile.years
+    search = NEW_SEARCH[profile.brand].format(zip=zip_code, series=profile.new_series)
     out = []
     for v in {v["vin"]: v for v in vehicles}.values():
         p = v.get("price") or {}
         dealer_price = p.get("advertizedPrice") or p.get("sellingPrice") or p.get("nonSpAdvertizedPrice")
         price = dealer_price or p.get("totalMsrp")
-        if v.get("isPreSold") or not price or not (year_min <= int(v["year"]) <= year_max + 1):
+        # Two profiles can share one feed: the 2026 ES hybrid and electric both come back under the series
+        # the site offers, so the profile's own VIN rule decides which cars are its own.
+        if (v.get("isPreSold") or not price or not (year_min <= int(v["year"]) <= year_max + 1)
+                or not profile.matches(v["vin"])):
             continue
         _, city, state, _, _ = dealers.get(v.get("dealerCd"), ("", "", "", 0, None))
         out.append(listing(
-            "toyota_new", v["vin"], v["year"], v.get("grade"), price, v.get("inventoryMileage"),
+            source, v["vin"], v["year"], v.get("grade"), price, v.get("inventoryMileage"),
             v.get("distance") if v.get("distance") is not None else UNKNOWN_DISTANCE,
             v.get("dealerMarketingName") or "", city, state,
-            v.get("dealerWebsite") or TCOM_SEARCH.format(zip=zip_code), condition="new",
+            v.get("dealerWebsite") or search, condition="new", profile=profile,
+            badge=(v.get("model") or {}).get("marketingTitle"),
             msrp=p.get("totalMsrp"), note=v.get("inventoryStatus"), fees=tcom_addons(v), msrp_only=not dealer_price,
             ext=exterior((v.get("extColor") or {}).get("marketingName"), ((v.get("extColor") or {}).get("colorFamilies") or [None])[0]),
             int_color=interior((v.get("intColor") or {}).get("marketingName"), ((v.get("intColor") or {}).get("colorFamilies") or [None])[0])))
     return out
 
 
-def toyota_new(zip_code, profile=CROWN, get=http_get, dealers=None, fetch=tcom_inventory):
-    vehicles = fetch(zip_code)
-    dealers = toyota_dealers(zip_code, {v["dealerCd"] for v in vehicles if v.get("dealerCd")}, get, dealers)
-    return parse_tcom(vehicles, zip_code, profile, dealers)
+def new_inventory(source, zip_code, profile, get=http_get, dealers=None, fetch=None):
+    """New cars from the maker's own site. `fetch` is looked up late so a test that forgets to stand in for the
+    browser fails instead of driving one."""
+    vehicles = (fetch or tcom_inventory)(zip_code, series=profile.new_series, brand=profile.brand,
+                                         url=NEW_SEARCH[profile.brand])
+    dealers = toyota_dealers(zip_code, {v["dealerCd"] for v in vehicles if v.get("dealerCd")}, get, dealers,
+                             brand=profile.dealer_brand)
+    return parse_tcom(vehicles, zip_code, profile, dealers, source)
 
 
-SOURCES = {"carfax": carfax, "toyota": toyota, "carfax_new": carfax_new, "toyota_new": toyota_new}
+def toyota_new(zip_code, profile=CROWN, get=http_get, dealers=None, fetch=None):
+    return new_inventory("toyota_new", zip_code, profile, get, dealers, fetch)
+
+
+def lexus_new(zip_code, profile, get=http_get, dealers=None, fetch=None):
+    return new_inventory("lexus_new", zip_code, profile, get, dealers, fetch)
+
+
+SOURCES = {"carfax": carfax, "toyota": toyota, "carfax_new": carfax_new, "toyota_new": toyota_new,
+           "lexus_new": lexus_new}
 BROWSER_SOURCES = {"carfax", "carfax_new"}
 
 

@@ -2,20 +2,29 @@
 
 carfindatron searches public dealer listings for specific cars, ranks them by what they would cost you to own and bring home, and writes a sortable HTML report for each vehicle. It keeps every scan in a local SQLite database, so repeated runs show price history, price drops and cars that have sold.
 
-It currently searches for two vehicles:
+It currently searches for four vehicles:
 
 | Profile | Vehicle | Listings |
 |---|---|---|
 | `crown` | Toyota Crown Platinum, 2025-2026 | certified pre-owned and new |
 | `es300h` | Lexus ES 300h Luxury and Ultra Luxury, 2025 | certified pre-owned (L/Certified) |
+| `es350h` | Lexus ES 350h, 2026-2027 | certified pre-owned and new |
+| `es350e` | Lexus ES 350e, 2026-2027 | certified pre-owned and new |
 
-Sources are Carfax, Toyota Certified and Lexus Certified inventory, and toyota.com new-car inventory.
+Sources are Carfax, Toyota Certified and Lexus Certified inventory, and toyota.com and lexus.com new-car
+inventory.
+
+The 2026 ES is a different car from the 2025 ES 300h, so it has its own pages: new series codes in both
+feeds, trims named Premium, Premium+ and Luxury, and no trim in the VIN. The hybrid and the electric are
+searched separately because one price model across both would compare cars whose prices are set by different
+things. All-wheel drive is part of the trim ("Premium+ AWD") for the same reason. The ES 500e and ES 500h are
+not searched.
 
 ## Requirements
 
 - macOS. Scheduling and notifications use launchd and macOS notifications.
 - [uv](https://docs.astral.sh/uv/)
-- Google Chrome, for the toyota.com new-car source and for Carfax. It runs in a window placed off screen for about ten seconds per scan.
+- Google Chrome, for the toyota.com and lexus.com new-car sources and for Carfax. It runs in a window placed off screen for about ten seconds per scan.
 
 ## Install
 
@@ -41,7 +50,7 @@ This writes `~/.config/carfindatron/config.json`. The `CARFINDATRON_ZIP` environ
 uv run carfindatron --open
 ```
 
-A full scan takes about 30 to 40 seconds. It prints a summary per vehicle in the terminal and writes the reports to `~/.local/share/carfindatron/`:
+A scan fetches each vehicle in turn, and the two browser-driven new-car sources are most of the time it takes. It prints a summary per vehicle in the terminal and writes the reports to `~/.local/share/carfindatron/`:
 
 - `report.html`: the first vehicle (the Crown)
 - `report-crown.html`, `report-es300h.html`: one page per vehicle, linked to each other by tabs at the top
@@ -49,8 +58,8 @@ A full scan takes about 30 to 40 seconds. It prints a summary per vehicle in the
 Common variations:
 
 ```
-uv run carfindatron --profiles es300h            # one vehicle
-uv run carfindatron --sources toyota             # skip the browser-based toyota.com source
+uv run carfindatron --profiles es350h            # one vehicle
+uv run carfindatron --sources toyota             # skip the browser-based new-car sources
 uv run carfindatron --report-only --open         # rebuild the pages from the last scan, no fetching
 ```
 
@@ -93,7 +102,9 @@ The table has one row per car. Click a column header to sort; click it again to 
 
 Above the table: condition (new or CPO), trim, mileage range, maximum distance, whether to hide cars with an accident or damage report, and whether to hide cars that look sold. **Exclude…** opens checkboxes for prior use, exterior color, roof and interior. Exclusions are remembered in your browser.
 
-The ES 300h page opens filtered to Luxury and Ultra Luxury between 10,000 and 25,000 miles.
+The ES 300h page opens filtered to Luxury and Ultra Luxury between 10,000 and 25,000 miles. A vehicle whose
+trim lineup is still new names no favourite trims, so its page opens on every trim and its headline figures
+and notifications cover all of them.
 
 ## Listings that are not really for sale
 
@@ -130,8 +141,8 @@ Scheduled runs post a macOS notification when a car in the focus trims appears o
 | Option | Default | Effect |
 |---|---|---|
 | `--zip`, `--save-zip` | from config | Search origin; `--save-zip` stores it |
-| `--profiles` | all | Vehicles to scan: `crown`, `es300h` |
-| `--sources` | `toyota,toyota_new` | Add `carfax`, `carfax_new` with `--augment` |
+| `--profiles` | all | Vehicles to scan: `crown`, `es300h`, `es350h`, `es350e` |
+| `--sources` | `toyota,toyota_new,lexus_new` | Add `carfax`, `carfax_new` with `--augment` |
 | `--augment` | off | Add the fetched sources to the last run instead of starting a new one |
 | `--free-radius` | 200 | Miles you would drive to collect a car |
 | `--ship-base`, `--ship-per-mile`, `--ship-min` | 350, 0.60, 500 | Shipping estimate beyond the radius |

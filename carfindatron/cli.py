@@ -98,6 +98,7 @@ def build(con, run_id, profile=CROWN, per_mile=None, delivery=analysis.Delivery(
     return {"zip": run["zip"], "run": {"ts": run["ts"], "errors": errors, "failures": failures},
             "profile": {"key": profile.key, "title": profile.title, "focus": list(profile.focus),
                         "has_new": any(s.endswith("_new") for s in profile.sources), "miles": profile.miles,
+                        "sources": report.source_labels(profile),
                         "nav": [{"key": p.key, "title": p.title, "href": f"report-{p.key}.html"} for p in PROFILES.values()]},
             "cars": cars, "gone": gone, "model": model, "states": states, "trend": report.trend(con, profile),
             "home_state": home, "weights": {"per_mile": per_mile, "per_mile_source": per_mile_source, **analysis.asdict(delivery)}}
@@ -107,7 +108,7 @@ def focus_cars(payload, clean=False):
     """The focus-trim cars worth ranking. Listings that look sold are left out: one had been the cheapest car
     in the report for six weeks, and it was cheap because its price stopped tracking the market in April."""
     focus = payload["profile"]["focus"]
-    return [c for c in payload["cars"] if c["trim"] in focus and not c.get("phantom")
+    return [c for c in payload["cars"] if (not focus or c["trim"] in focus) and not c.get("phantom")
             and not (clean and c.get("accident"))]
 
 
@@ -126,9 +127,10 @@ def text(payload, top=25):
     if len(plat) > top:
         lines.append(f"  ... {len(plat) - top} more in the report")
     n_new = sum(c["condition"] == "new" for c in plat)
-    lines.append(f"\n{' / '.join(payload['profile']['focus'])}: {len(plat) - n_new} CPO, {n_new} new. "
+    focus = payload["profile"]["focus"]
+    lines.append(f"\n{' / '.join(focus) if focus else 'every trim'}: {len(plat) - n_new} CPO, {n_new} new. "
                  f"{len(payload['cars'])} stored this run.")
-    ghosts = sorted((c for c in payload["cars"] if c.get("phantom") and c["trim"] in payload["profile"]["focus"]),
+    ghosts = sorted((c for c in payload["cars"] if c.get("phantom") and (not focus or c["trim"] in focus)),
                     key=lambda c: c["cost"])
     if ghosts:
         lines.append(f"\nProbably sold, left out of the ranking ({len(ghosts)}):")
