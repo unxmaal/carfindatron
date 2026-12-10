@@ -212,9 +212,11 @@ def fee_flags(cars):
 
 
 def new_discount(cars, focus=("Platinum",)):
-    """Discount off MSRP that the more flexible quarter of dealers advertise on new focus-trim cars (75th percentile)."""
+    """Discount off MSRP that the more flexible quarter of dealers advertise on new focus-trim cars (75th
+    percentile). No focus trims means every trim counts."""
     d = sorted((c["msrp"] - c["price"]) / c["msrp"] for c in cars
-               if c.get("condition") == "new" and c.get("trim") in focus and c.get("msrp") and not c.get("msrp_only"))
+               if c.get("condition") == "new" and (not focus or c.get("trim") in focus)
+               and c.get("msrp") and not c.get("msrp_only"))
     return max(0.0, d[3 * len(d) // 4]) if len(d) >= 8 else 0.0
 
 

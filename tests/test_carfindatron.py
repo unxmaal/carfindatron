@@ -1,5 +1,7 @@
 import contextlib
 import copy
+import importlib.util
+import inspect
 from datetime import date
 import json
 import random
@@ -12,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from carfindatron import analysis, cli, report, sources, store
-from carfindatron.profiles import CROWN, ES300H
+from carfindatron import analysis, cli, profiles, report, sources, store
+from carfindatron.profiles import CROWN, ES300H, ES350E, ES350H, PROFILES, badge_trim
 
 FIX = Path(__file__).parent / "fixtures"
 ZIP = (FIX / "ZIP").read_text().strip()
@@ -40,8 +42,31 @@ def dealer_rows(api):
 
 TCOM = json.loads((FIX / "tcom.json").read_text())
 
+# Hand-built, not recorded: lexus.com answers the same GraphQL service as toyota.com, but it began refusing
+# automated page loads while the source was being written, so the shape below is the toyota.com payload with
+# two real 2026 ES 350h cars in it. The field names are the ones captured from the live query.
+LEXUS_NEW = [
+    {"vin": "JTHBECA12T2009001", "year": 2026, "grade": "ES 350h", "dealerCd": "66024",
+     "dealerMarketingName": "Example Lexus", "dealerWebsite": "https://d.example/new-inventory/",
+     "distance": 12, "isPreSold": False, "inventoryStatus": None, "inventoryMileage": 4,
+     "model": {"marketingName": "ES 350h PREMIUM+", "marketingTitle": "ES 350h PREMIUM+"},
+     "price": {"totalMsrp": 56930, "advertizedPrice": 56930, "sellingPrice": 56930},
+     "extColor": {"marketingName": "CLOUD BURST GRAY", "colorFamilies": ["Gray"]},
+     "intColor": {"marketingName": "BLACK", "colorFamilies": ["Black"]}, "options": []},
+    {"vin": "JTHBGCD19T2009002", "year": 2026, "grade": "Premium", "dealerCd": "66024",
+     "dealerMarketingName": "Example Lexus", "dealerWebsite": "https://d.example/new-inventory/",
+     "distance": 12, "isPreSold": False, "inventoryStatus": "in transit", "inventoryMileage": 0,
+     "model": {"marketingName": "ES 350h AWD PREMIUM", "marketingTitle": "ES 350h PREMIUM AWD"},
+     "price": {"totalMsrp": 54280, "advertizedPrice": 53900, "sellingPrice": 53900},
+     "extColor": {"marketingName": "ULTRA WHITE", "colorFamilies": ["White"]},
+     "intColor": {"marketingName": "MACADAMIA", "colorFamilies": ["Tan"]}, "options": []}]
+
 
 LEXUS = json.loads((FIX / "lexus.json").read_text())
+
+
+def raw_lexus(prefix="rest/uvii"):
+    return {v["vin"]: v for u, d in LEXUS.items() if prefix in u for v in d.get("vehicleSummary", [])}
 
 
 def fake_get(url):
@@ -63,9 +88,20 @@ def fake_sources(monkeypatch):
         fn = getattr(sources, name)
         monkeypatch.setitem(sources.SOURCES, name, lambda *a, fn=fn, **kw: fn(*a, **{"get": fake_get, **kw}))
     monkeypatch.setitem(sources.SOURCES, "toyota_new", lambda *a, **kw: sources.toyota_new(
-        *a, fetch=lambda z: copy.deepcopy(TCOM), **{"get": fake_get, **kw}))
+        *a, fetch=lambda z, **_: copy.deepcopy(TCOM), **{"get": fake_get, **kw}))
+    monkeypatch.setitem(sources.SOURCES, "lexus_new", lambda *a, **kw: sources.lexus_new(
+        *a, fetch=lambda z, **_: copy.deepcopy(LEXUS_NEW), **{"get": fake_get, **kw}))
     # No test may launch Chrome: the fixtures already stand in for what the browser would fetch.
     monkeypatch.setattr(cli, "carfax_session", lambda: contextlib.nullcontext())
+
+
+@pytest.fixture(autouse=True)
+def never_launch_chrome(monkeypatch):
+    """A source that reaches the live site hangs the suite instead of failing it, and a new source is easy to
+    register without a fixture seam, so the browser entry point refuses every test that gets that far."""
+    def refuse(*a, **kw):
+        raise AssertionError("a test reached tcom_inventory, which launches Chrome")
+    monkeypatch.setattr(sources, "tcom_inventory", refuse)
 
 
 REAL_CONFIG = cli.CONFIG
@@ -358,7 +394,7 @@ def test_an_augment_records_its_own_failure_rather_than_leaving_a_stale_one(con,
 
 def test_carfax_sources_need_a_browser_and_are_out_of_the_daily_default():
     assert sources.BROWSER_SOURCES == {"carfax", "carfax_new"}
-    assert set(cli.DAILY_SOURCES) == {"toyota", "toyota_new"}
+    assert set(cli.DAILY_SOURCES) == {"toyota", "toyota_new", "lexus_new"}
     assert not set(cli.DAILY_SOURCES) & sources.BROWSER_SOURCES, "a scheduled run must not need a browser session"
     assert sources.BROWSER_SOURCES < set(sources.SOURCES), "they stay reachable with --sources"
 
@@ -646,7 +682,7 @@ def test_parse_tcom_skips_presold_and_prefers_dealer_price():
 
 
 def test_toyota_new_resolves_known_dealer_locations():
-    new = sources.toyota_new(ZIP, CROWN, get=fake_get, dealers={}, fetch=lambda z: copy.deepcopy(TCOM))
+    new = sources.toyota_new(ZIP, CROWN, get=fake_get, dealers={}, fetch=lambda z, **kw: copy.deepcopy(TCOM))
     rows = dealer_rows(TOYOTA)
     by = {v["vin"]: v for v in TCOM}
     located = [l for l in new if by[l["vin"]].get("dealerCd") in rows]
@@ -1028,7 +1064,8 @@ def test_both_profiles_write_their_own_pages(tmp_path, monkeypatch, capsys):
     assert '"key":"es300h"' in es and '"miles":[10000,25000]' in es and "report-crown.html" in es
     assert page.read_text() == (tmp_path / "report-crown.html").read_text()
     con = sqlite3.connect(tmp_path / "c.db")
-    assert dict(con.execute("SELECT model, COUNT(DISTINCT vin) FROM listings GROUP BY model").fetchall()).keys() == {"crown", "es300h"}
+    assert dict(con.execute("SELECT model, COUNT(DISTINCT vin) FROM listings GROUP BY model").fetchall()).keys() == {
+        "crown", "es300h", "es350h", "es350e"}
 
 
 def test_profiles_do_not_see_each_others_cars_in_change_detection(tmp_path, monkeypatch):
@@ -1126,9 +1163,10 @@ def test_build_survives_a_us_format_date_already_in_the_database(tmp_path):
     assert c["listed_since"] == "2026-09-08" and c["days"] == 22
 
 
-TCOM_VARIABLES = {"operationName": "getVehicles", "query": "query getVehicles($distance: Int) { locateVehiclesByZip }",
+TCOM_VARIABLES = {"operationName": "getVehicles",
+                  "query": "query getVehicles($distance: Int) { locateVehiclesByZip { vehicleSummary { vin } } }",
                   "variables": {"zipCode": "10001", "distance": 20, "pageNo": 1, "pageSize": 250, "interiorMedia": True}}
-TCOM_INLINE = {"query": "query { locateVehiclesByZip(zipCode: \"10001\", pageNo: 1, pageSize: 250, distance: 20, interiorMedia: true) }"}
+TCOM_INLINE = {"query": "query { locateVehiclesByZip(zipCode: \"10001\", pageNo: 1, pageSize: 250, distance: 20, interiorMedia: true) { vehicleSummary { vin } } }"}
 
 
 def test_tcom_page_sets_distance_and_page_in_either_query_shape():
@@ -1327,3 +1365,264 @@ def test_the_newest_feed_date_wins_when_two_sources_carry_a_car(con):
     b = sources.listing("toyota", WACO, 2026, "Platinum", 46000, 1, 1, "", "", "", "", feed_updated="2026-10-21")
     [c] = store.merged(con, store.record_run(con, ZIP, [a, b], []))
     assert c["feed_updated"] == "2026-10-21"
+
+
+# --- the 2026 Lexus ES 350h and ES 350e (issue #19) ---
+
+def es_certified(profile):
+    return sources.toyota(ZIP, profile, get=fake_get, dealers={})
+
+
+def test_the_2026_es_trim_comes_from_the_marketing_title_not_its_grade():
+    cars = {l["vin"]: l for l in es_certified(ES350H) + es_certified(ES350E)}
+    raw = {vin: v for vin, v in raw_lexus().items() if vin in cars}
+    assert raw, "the recorded fixture carries no 2026 ES"
+    lying = [vin for vin, v in raw.items() if sources.re.search(r"ES \d{3}", v.get("grade") or "")]
+    assert lying, "the fixture no longer holds a car whose grade is the model name"
+    for vin in lying:
+        assert cars[vin]["trim"] and "ES" not in cars[vin]["trim"], vin
+    disagree = [vin for vin, v in raw.items()
+                if badge_trim(v["grade"]) != badge_trim(v["model"]["marketingTitle"])]
+    assert len(disagree) >= 4, "the grade field used to be wrong on four of the recorded cars"
+    for vin, v in raw.items():
+        assert cars[vin]["trim"] == badge_trim(v["model"]["marketingTitle"])
+
+
+def test_every_recorded_2026_es_gets_a_trim():
+    cars = es_certified(ES350H) + es_certified(ES350E)
+    assert cars and all(c["trim"] for c in cars)
+    assert {c["trim"] for c in cars} == {"Premium", "Premium+", "Premium AWD", "Premium+ AWD", "Luxury"}
+
+
+def test_all_wheel_drive_rides_in_the_trim_so_the_price_model_compares_like_with_like():
+    assert badge_trim("ES 350h PREMIUM+ AWD") == "Premium+ AWD"
+    assert badge_trim("ES 350h AWD PREMIUM+") == "Premium+ AWD"
+    assert badge_trim("ES 350h PREMIUM+") == "Premium+"
+    h = es_certified(ES350H)
+    assert any(c["trim"].endswith(" AWD") for c in h) and any(not c["trim"].endswith(" AWD") for c in h)
+    assert all(c["trim"].endswith(" AWD") == c["vin"].startswith("JTHBG") for c in h)
+
+
+def test_one_trim_has_one_spelling_whichever_source_names_it():
+    assert badge_trim("350h Premium Plus") == badge_trim("ES 350h PREMIUM+") == "Premium+"
+    assert badge_trim("Premium") == "Premium"
+    assert badge_trim("ES 350h F-Sport Handling AWD") == "F SPORT Handling AWD"
+    assert badge_trim("ES 350h") is None and badge_trim(None) is None
+
+
+def test_vin_position_five_routes_the_es_and_leaves_the_500e_out():
+    assert ES350H.matches("JTHBECA12T2007574") and ES350H.matches("JTHBGCD11T2005532")
+    assert ES350E.matches("JTHBCCA10T2002167")
+    assert not ES350H.matches("JTHBCCA10T2002167") and not ES350E.matches("JTHBECA12T2007574")
+    assert not ES350E.matches("JTHBDCD15T2001248"), "the 500e is a different car and was not asked for"
+    assert not ES350H.matches("JTHBDCD15T2001248")
+    e = es_certified(ES350E)
+    assert e and all(c["vin"].startswith("JTHBC") and c["model"] == "es350e" for c in e)
+    assert all("500e" not in raw_lexus()[c["vin"]]["model"]["marketingTitle"] for c in e)
+
+
+def test_the_two_es_generations_never_land_in_each_others_profile():
+    assert not ES300H.matches("JTHBECA12T2007574") and not ES350H.matches("58ADA1C10SU058148")
+    h = es_certified(ES350H)
+    assert h and all(c["year"] >= 2026 for c in h)
+    cf350 = sources.carfax(ZIP, ES350H, get=fake_get)
+    cf300 = sources.carfax(ZIP, ES300H, get=fake_get)
+    assert cf350 and all(c["year"] >= 2026 and c["vin"][:5] in ("JTHBE", "JTHBG") for c in cf350)
+    assert cf300 and not {c["vin"] for c in cf300} & {c["vin"] for c in cf350}
+
+
+def test_a_profile_that_names_no_focus_trims_ranks_every_trim(con):
+    cars = [dict(sources.listing("toyota", f"JTHBECA1{i}T200000{i}", 2026, None, 50000 + 100 * i, 10, 5,
+                                 "D", "C", "NY", "", profile=ES350H), badge=b)
+            for i, b in enumerate(("ES 350h PREMIUM", "ES 350h PREMIUM+ AWD", "ES 350h LUXURY"))]
+    cars = [sources.listing("toyota", c["vin"], 2026, None, c["price"], 10, 5, "D", "C", "NY", "",
+                            profile=ES350H, badge=c["badge"]) for c in cars]
+    run = store.record_run(con, ZIP, cars, [])
+    payload = cli.build(con, run, ES350H)
+    assert payload["profile"]["focus"] == []
+    assert len(cli.focus_cars(payload)) == 3
+    assert {c["trim"] for c in cli.focus_cars(payload)} == {"Premium", "Premium+ AWD", "Luxury"}
+    assert "every trim: 3 CPO, 0 new." in cli.text(payload)
+
+
+def test_the_trend_chart_covers_every_trim_when_the_profile_names_none(con):
+    cars = [sources.listing("toyota", v, 2026, None, price, 10, 5, "D", "C", "NY", "", profile=ES350H, badge=b)
+            for v, price, b in (("JTHBECA10T2000001", 50000, "ES 350h PREMIUM"),
+                                ("JTHBGCD10T2000002", 56000, "ES 350h LUXURY AWD"))]
+    store.record_run(con, ZIP, cars, [])
+    [point] = report.trend(con, ES350H)
+    assert point["cpo"]["n"] == 2 and point["cpo"]["median"] == 53000
+    assert report.trend(con, ES300H) == [], "a profile with focus trims still filters by them"
+
+
+def test_the_es_page_offers_one_all_trims_option_and_no_focus_shortcut(con):
+    cars = [sources.listing("toyota", "JTHBECA10T2000001", 2026, None, 50000, 10, 5, "D", "C", "NY", "",
+                            profile=ES350H, badge="ES 350h PREMIUM")]
+    page = report.render(cli.build(con, store.record_run(con, ZIP, cars, []), ES350H))
+    assert '"focus":[]' in page
+    assert 'if(FOCUS.length)opt("__focus",FL)' in page
+    assert "inFocus=c=>!FOCUS.length||FOCUS.includes(c.trim)" in page
+    assert 'FL=FOCUS.length?FOCUS.join(" / "):"Every trim"' in page
+
+
+def test_a_lexus_page_never_claims_it_read_toyota_com(con):
+    assert report.source_labels(CROWN) == ["Carfax", "Toyota Certified", "toyota.com"]
+    assert report.source_labels(ES350H) == [
+        "Carfax", "Lexus Certified (via Toyota's certified inventory)", "lexus.com"]
+    cars = [sources.listing("lexus_new", "JTHBECA10T2000001", 2026, None, 50000, 0, 5, "D", "C", "NY", "",
+                            condition="new", profile=ES350H, badge="ES 350h PREMIUM")]
+    page = report.render(cli.build(con, store.record_run(con, ZIP, cars, []), ES350H))
+    assert '"sources":["Carfax","Lexus Certified (via Toyota\'s certified inventory)","lexus.com"]' in page
+    assert "toyota.com" not in page
+
+
+def test_the_new_inventory_query_is_substituted_when_the_page_only_asks_for_a_count():
+    count_only = {"query": "query getPagesVehicles($zipCode: String) { locateVehiclesByZip(zipCode: $zipCode, "
+                           "pageSize: 1) { pagination { totalRecords } } }",
+                  "variables": {"zipCode": "10001", "seriesCodes": "eshybrid", "distance": 20,
+                                "themeFullName": "LEXUS"}}
+    out = sources.tcom_page(count_only, 3, 5000, 250, series="es", brand="LEXUS")
+    assert "vehicleSummary" in out["query"] and "marketingTitle" in out["query"]
+    assert out["variables"] == {"zipCode": "10001", "seriesCodes": "es", "distance": 5000, "pageNo": 3,
+                                "pageSize": 250, "themeFullName": "LEXUS", "brand": "LEXUS"}
+    page_query = {"query": "query getVehicles { locateVehiclesByZip { vehicleSummary { vin } } }",
+                  "variables": {"zipCode": "10001", "seriesCodes": "toyotacrown"}}
+    kept = sources.tcom_page(page_query, 2, 5000, 250, series="es", brand="LEXUS")
+    assert kept["query"] == page_query["query"], "a page that asks for cars keeps its own query"
+    assert kept["variables"]["seriesCodes"] == "toyotacrown" and kept["variables"]["pageNo"] == 2
+
+
+def test_each_brand_fetches_new_cars_from_its_own_site():
+    seen = {}
+
+    def fetch(zip_code, **kw):
+        seen.update(zip_code=zip_code, **kw)
+        return []
+    for profile, host, series in ((CROWN, "www.toyota.com", "toyotacrown"),
+                                  (ES350H, "www.lexus.com", "eshybrid"),
+                                  (ES350E, "www.lexus.com", "es")):
+        sources.new_inventory("x", ZIP, profile, get=fake_get, dealers={}, fetch=fetch)
+        assert seen["series"] == series and seen["brand"] == profile.brand
+        assert seen["url"].format(zip=ZIP, series=series) == \
+            f"https://{host}/search-inventory/model/{series}/?zipcode={ZIP}"
+
+
+def test_new_lexus_cars_are_stored_as_lexus_new_and_use_the_lexus_locator():
+    asked = []
+
+    def get(url):
+        asked.append(url)
+        return fake_get(url)
+    out = sources.lexus_new(ZIP, ES350H, get=get, dealers={}, fetch=lambda z, **kw: copy.deepcopy(LEXUS_NEW))
+    assert {l["source"] for l in out} == {"lexus_new"} and {l["model"] for l in out} == {"es350h"}
+    assert {l["condition"] for l in out} == {"new"} and {l["trim"] for l in out} == {"Premium+", "Premium AWD"}
+    assert all("brandId=2" in u for u in asked if "/rest/dealers?" in u), asked
+    assert not any("brandId=1" in u for u in asked)
+
+
+def test_no_source_reaches_the_browser_without_a_fixture_in_its_place(monkeypatch):
+    fake_sources(monkeypatch)
+    assert set(sources.SOURCES) == {"carfax", "carfax_new", "toyota", "toyota_new", "lexus_new"}
+    with pytest.raises(AssertionError, match="launches Chrome"):
+        sources.toyota_new(ZIP, CROWN, get=fake_get, dealers={})
+
+
+def recorder_module():
+    spec = importlib.util.spec_from_file_location(
+        "record_fixtures", Path(__file__).parent.parent / "scripts" / "record_fixtures.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_recorder_keeps_the_marketing_title_both_feeds_put_the_trim_in():
+    rf = recorder_module()
+    car = {"vin": "JTHBECA10T2000001", "year": 2026, "grade": "ES 350h", "price": {"sellingPrice": 55000},
+           "model": {"marketingName": "ES 350h PREMIUM+", "marketingTitle": "ES 350h PREMIUM+", "modelCd": "9560"}}
+    kept = rf.trim_toyota({"vehicleSummary": [dict(car)]})["vehicleSummary"][0]
+    assert badge_trim(kept["model"]["marketingTitle"]) == "Premium+"
+    assert "modelCd" not in kept["model"], "the recorder keeps what the code reads and no more"
+    assert badge_trim(rf.trim_tcom(dict(car))["model"]["marketingTitle"]) == "Premium+"
+    assert all(v["model"]["marketingTitle"] for vin, v in raw_lexus().items() if vin.startswith("JTHB"))
+
+
+def test_all_four_profiles_write_their_own_page(tmp_path, monkeypatch, capsys):
+    fake_sources(monkeypatch)
+    page = tmp_path / "report.html"
+    assert cli.main(["--db", str(tmp_path / "c.db"), "--html", str(page)]) == 0
+    out = capsys.readouterr().out
+    assert "== Lexus ES 350h ==" in out and "== Lexus ES 350e ==" in out and "WARNING" not in out
+    for key in ("crown", "es300h", "es350h", "es350e"):
+        assert f'"profile":{{"key":"{key}"' in (tmp_path / f"report-{key}.html").read_text()
+    con = sqlite3.connect(tmp_path / "c.db")
+    assert dict(con.execute("SELECT model, COUNT(DISTINCT vin) FROM listings GROUP BY model").fetchall()) == {
+        "crown": 774, "es300h": 83, "es350h": 12, "es350e": 6}
+
+
+def test_the_new_car_discount_reads_every_trim_when_the_profile_names_none():
+    cars = [{"condition": "new", "trim": t, "msrp": 60000, "price": 60000 - 500 * i, "msrp_only": False}
+            for i, t in enumerate(("Premium", "Premium+", "Luxury", "Premium AWD") * 3)]
+    assert analysis.new_discount(cars, ()) > 0
+    assert analysis.new_discount(cars, ("Platinum",)) == 0
+    assert analysis.new_discount(cars, ("Premium",)) == 0, "three cars is too few to fit a discount"
+
+
+# --- the gauntlet pass over #19: the seams nobody owned ---
+
+def test_every_profile_names_sources_and_a_new_series_that_exist():
+    for p in PROFILES.values():
+        assert set(p.sources) <= set(sources.SOURCES), p.key
+        maker_new = [s for s in p.sources if s.endswith("_new") and s != "carfax_new"]
+        for name in maker_new:
+            assert name == f"{p.brand.lower()}_new", (p.key, name)
+            assert p.new_series, f"{p.key} fetches new cars with no series slug"
+            assert p.brand in sources.NEW_SEARCH, p.key
+    assert "HONDA" not in sources.NEW_SEARCH
+    with pytest.raises(KeyError):
+        sources.NEW_SEARCH["HONDA"]
+
+
+def test_the_report_names_an_unknown_source_rather_than_guessing_one():
+    odd = profiles.Profile(key="x", title="X", make="X", carfax_model="X", brand="HONDA", series="s",
+                           dealer_brand=9, years=(2026, 2026), focus=(), sources=("mystery", "toyota"))
+    assert report.source_labels(odd) == ["mystery", "toyota"]
+
+
+def test_the_substituted_query_selects_every_field_the_parser_reads():
+    src = inspect.getsource(sources.parse_tcom) + inspect.getsource(sources.tcom_addons)
+    wanted = set(re.findall(r'\.get\("(\w+)"', src)) - {"grade"}
+    assert len(wanted) > 10, wanted
+    missing = [f for f in wanted if f not in sources.LISTING_QUERY]
+    assert not missing, f"the query we substitute for the page's own does not ask for {missing}"
+
+
+def test_no_profile_that_searches_new_cars_has_fallen_behind_the_calendar():
+    """A new car is a current or next model year by definition, so a profile with a new-car source whose
+    window ends in the past silently finds nothing. A certified-only profile may pin a closed generation:
+    es300h means the 2025 car and there is no later one."""
+    year = date.today().year
+    for p in PROFILES.values():
+        if any(s.endswith("_new") for s in p.sources):
+            assert p.years[1] >= year, f"{p.key} searches {p.years}; dealers are selling {year} cars"
+
+
+def test_the_two_dealer_locators_never_share_a_code():
+    """The dealers table is keyed on (code, zip) with no brand, so the Toyota and Lexus locators would
+    overwrite each other's rows if their code ranges ever met. Today they do not: 0-5 and 6."""
+    def codes(api):
+        return {r["dealerParty"]["partyID"]["value"]
+                for u, d in api.items() if "/rest/dealers?" in u
+                for loc in (d.get("showDealerLocatorDataArea") or {}).get("dealerLocator", [])
+                for r in loc.get("dealerLocatorDetail", [])}
+    toyota, lexus = codes(TOYOTA), codes(LEXUS)
+    assert len(toyota) > 1000 and len(lexus) > 200
+    assert not toyota & lexus, "the dealers table has no brand in its key"
+    assert toyota & (lexus | {next(iter(toyota))}), "and this check does find a shared code"
+
+
+def test_the_readme_lists_the_vehicles_and_the_defaults_the_code_has():
+    md = (Path(__file__).parent.parent / "README.md").read_text()
+    assert "Vehicles to scan: " + ", ".join(f"`{k}`" for k in PROFILES) in md
+    assert f"| `--sources` | `{','.join(cli.DAILY_SOURCES)}` |" in md
+    for key in PROFILES:
+        assert f"| `{key}` |" in md, f"{key} is searched and the README's vehicle table does not list it"
